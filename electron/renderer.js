@@ -39,6 +39,10 @@ document.addEventListener("DOMContentLoaded", function () {
     /* Bullet-mode for the currently generating answer */
     let currentBulletMode = false;
 
+    /* ✅ FIX: 500ms → 150ms to stop dropping real STT */
+    let justCleared = false;
+    let justClearedTimer = null;
+
     /* ============ ELEMENTS ============ */
     const qaQuestion = document.getElementById("qaQuestion");
     const qaAnswer = document.getElementById("qaAnswer");
@@ -88,7 +92,6 @@ document.addEventListener("DOMContentLoaded", function () {
         return d.innerHTML;
     }
 
-    /* Inline markdown: **bold** → colored-only bold; `code` → inline code */
     function renderInline(text) {
         if (!text) return '';
         const parts = String(text).split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
@@ -106,7 +109,6 @@ document.addEventListener("DOMContentLoaded", function () {
         return out;
     }
 
-    /* Split a paragraph into sentences. Keeps punctuation. */
     function splitIntoSentences(text) {
         if (!text) return [];
         const t = text.trim();
@@ -115,9 +117,6 @@ document.addEventListener("DOMContentLoaded", function () {
         return parts.map(s => s.trim()).filter(Boolean);
     }
 
-    /* Turn the raw accumulated stream text into final HTML.
-       Same function is used during streaming, at completion, and when
-       restoring from history — guaranteeing identical formatting. */
     function formatAnswerHtml(rawText, options) {
         const opts = options || {};
         const wantBullets = !!opts.bulletMode;
@@ -134,7 +133,6 @@ document.addEventListener("DOMContentLoaded", function () {
 
             if (!trimmed) { i++; continue; }
 
-            /* ---- Fenced code block ``` ---- */
             if (trimmed.startsWith('```')) {
                 const lang = trimmed.slice(3).trim() || 'code';
                 const codeLines = [];
@@ -143,7 +141,7 @@ document.addEventListener("DOMContentLoaded", function () {
                     codeLines.push(lines[i]);
                     i++;
                 }
-                i++; // skip closing ```
+                i++;
                 const codeText = codeLines.join('\n');
                 html += (
                     `<div class="chatgpt-code-block">` +
@@ -157,7 +155,6 @@ document.addEventListener("DOMContentLoaded", function () {
                 continue;
             }
 
-            /* ---- Explicit bullet: "- ", "* ", "• ", "1. " ---- */
             const bulletMatch = trimmed.match(/^(?:[-*•]|\d+\.)\s+(.*)$/);
             if (bulletMatch) {
                 html += `<div class="bullet-item"><span class="bullet-dot">•</span><span class="bullet-text">${renderInline(bulletMatch[1])}</span></div>`;
@@ -165,7 +162,6 @@ document.addEventListener("DOMContentLoaded", function () {
                 continue;
             }
 
-            /* ---- Paragraph (optionally split into sentence bullets) ---- */
             if (wantBullets) {
                 const sentences = splitIntoSentences(trimmed);
                 for (const s of sentences) {
@@ -180,7 +176,6 @@ document.addEventListener("DOMContentLoaded", function () {
         return html;
     }
 
-    /* Render accumulated raw text into a container. Idempotent. */
     function renderAnswer(container, rawText, options) {
         if (!container) return;
         if (!rawText) {
@@ -193,7 +188,6 @@ document.addEventListener("DOMContentLoaded", function () {
         wireCodeBlockCopyButtons(container);
     }
 
-    /* Back-compat shims so any existing call sites keep working. */
     function renderStreamingAnswer(container, text) {
         renderAnswer(container, text, { bulletMode: currentBulletMode });
     }
@@ -202,7 +196,6 @@ document.addEventListener("DOMContentLoaded", function () {
         renderAnswer(container, text, { bulletMode: currentBulletMode });
     }
 
-    /* Whether the current answer should be rendered as per-sentence bullets. */
     function detectBulletMode(userText) {
         if (!userText) return false;
         const t = String(userText).toLowerCase();
@@ -452,6 +445,11 @@ document.addEventListener("DOMContentLoaded", function () {
     /* ============ Q&A HISTORY NAVIGATION ============ */
     function pushToQaHistory(question, rawText, bulletMode) {
         if (!question) return;
+        // ✅ FIX: don't push empty answers
+        if (!rawText || !rawText.trim()) {
+            console.log('⚠️ Skipping empty answer in qaHistory');
+            return;
+        }
 
         if (qaHistoryIndex >= 0 && qaHistoryIndex < qaHistory.length - 1) {
             qaHistory = qaHistory.slice(0, qaHistoryIndex + 1);
@@ -644,15 +642,58 @@ document.addEventListener("DOMContentLoaded", function () {
             qaAnswer.innerHTML = '<div class="thinking">Generating answer…</div>';
         }
 
-        try {
-            const endpoint = hasImage
-                ? "http://127.0.0.1:8000/api/chat-question-image"
-                : "http://127.0.0.1:8000/api/answer-stream-fast";
-
+                try {
             const payload = hasImage
-                ? { text: questionText, image: imageToSend }
-                : { text: questionText };
+                ? {
+                    text: questionText,
+                    image: imageToSend,
+                    region: "full",
+                    session_id: currentSessionId,
+                    request_id: (crypto.randomUUID?.() || String(Date.now()) + Math.random())
+                  }
+                : {
+                    text: questionText,
+                    session_id: currentSessionId,
+                    request_id: (crypto.randomUUID?.() || String(Date.now()) + Math.random())
+                  };
 
+            // ✅ FIX: screenshot uses the real backend route (JSON, not SSE)
+            if (hasImage) {
+                const endpoint = "http://127.0.0.1:8000/api/screenshot-analyze";
+                const t0 = performance.now();
+                const r = await fetch(endpoint, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify(payload)
+                });
+
+                if (!r.ok) {
+                    let errBody = "";
+                    try { errBody = await r.text(); } catch (_) {}
+                    console.error("[screenshot] HTTP", r.status, errBody);
+                    qaAnswer.innerHTML = `<div class="error">Screenshot failed (HTTP ${r.status}): ${escapeHtml(errBody.slice(0, 400))}</div>`;
+                    return;
+                }
+
+                const d = await r.json();
+                console.log(`📸 Screenshot answered in ${(performance.now()-t0).toFixed(0)}ms`, d);
+
+                if (!d || !d.success || !d.analysis) {
+                    const realError = d && (d.error || d.detail) || "empty response";
+                    qaAnswer.innerHTML = `<div class="error">Screenshot failed: ${escapeHtml(realError)}</div>`;
+                    return;
+                }
+
+                renderAnswer(qaAnswer, d.analysis, { bulletMode: currentBulletMode });
+                pushToQaHistory(displayQuestion, d.analysis, currentBulletMode);
+                setTimeout(() => {
+                    qaQuestion.textContent = "Listening for next question...";
+                }, 500);
+                return;
+            }
+
+            // ---- TEXT PATH (SSE) ----
+            const endpoint = "http://127.0.0.1:8000/api/answer-stream-fast";
             const t0 = performance.now();
             const r = await fetch(endpoint, {
                 method: "POST",
@@ -664,6 +705,7 @@ document.addEventListener("DOMContentLoaded", function () {
             const decoder = new TextDecoder();
             let buf = "", acc = "";
             let firstTokenLogged = false;
+            let gotAnyToken = false;
 
             while (true) {
                 const { value, done } = await reader.read();
@@ -680,6 +722,7 @@ document.addEventListener("DOMContentLoaded", function () {
                                 console.log(`⚡ First token in ${(performance.now()-t0).toFixed(0)}ms`);
                                 firstTokenLogged = true;
                             }
+                            gotAnyToken = true;
                             acc += d.content || "";
                             if (qaAnswer.querySelector('.screenshot-result, .thinking')
                                 && acc.length > 0
@@ -688,7 +731,6 @@ document.addEventListener("DOMContentLoaded", function () {
                             }
                             renderStreamingAnswer(qaAnswer, acc);
                         } else if (d.type === "ai_complete") {
-                            // Always re-render from raw so stream HTML == final HTML.
                             renderAnswer(qaAnswer, acc, { bulletMode: currentBulletMode });
                             console.log(`✅ Complete in ${(performance.now()-t0).toFixed(0)}ms`);
                             pushToQaHistory(displayQuestion, acc, currentBulletMode);
@@ -700,6 +742,12 @@ document.addEventListener("DOMContentLoaded", function () {
                         }
                     } catch (_) {}
                 }
+            }
+
+            // ✅ FIX: watchdog — if nothing arrived, show a clear error
+            if (!gotAnyToken) {
+                console.error('⚠️ Stream finished with no tokens');
+                qaAnswer.innerHTML = `<div class="error">No response from model — try again.</div>`;
             }
         } catch (e) {
             console.error("sendChatQuestion failed:", e);
@@ -767,93 +815,121 @@ document.addEventListener("DOMContentLoaded", function () {
     }
 
     /* ============ ANSWER ============ */
-       async function handleAnswerButton() {
+    async function handleAnswerButton() {
         if (!isSessionActive || !currentSessionId) {
             showInAppAlert("Start or reopen a session first");
             return;
         }
-        if (!currentTranscript.trim()) {
+
+        let q = (currentTranscript || "").trim();
+        if (!q) q = (lastPartialText || "").trim();
+        if (!q) {
+            const displayed = (qaQuestion?.textContent || "").trim();
+            const ignored = new Set([
+                "", "Listening...", "Listening for next question...",
+                "Listening for new question...", "AI is answering...",
+                "Session started!", "Session ended"
+            ]);
+            if (!ignored.has(displayed)) q = displayed;
+        }
+        if (!q) {
             showInAppAlert("Please speak or type a question first");
             return;
         }
         if (isAiResponding) return;
 
-        const q = currentTranscript.trim();
+        currentTranscript = "";
+        lastPartialText = "";
+        lastProcessedText = "";
+        lastProcessedTime = 0;
+        lastFinalText = "";
+
+        // ✅ FIX: shorter guard
+        justCleared = true;
+        if (justClearedTimer) clearTimeout(justClearedTimer);
+        justClearedTimer = setTimeout(() => { justCleared = false; }, 150);
+
         isAiResponding = true;
         if (btnAnswer) btnAnswer.disabled = true;
 
         currentBulletMode = detectBulletMode(q);
 
-        currentTranscript = "";
-        qaQuestion.textContent = "AI is answering...";
-        qaAnswer.innerHTML = '<div class="thinking">Preparing answer...</div>';
+        if (qaQuestion) {
+            qaQuestion.textContent = "";
+            qaQuestion.classList.remove("partial-text");
+        }
+        if (qaAnswer) {
+            qaAnswer.innerHTML = `<div class="thinking">Answering: "${escapeHtml(q)}"…</div>`;
+        }
 
         try {
+            // ✅ FIX: send session_id + request_id
             const r = await fetch("http://127.0.0.1:8000/api/answer-stream-fast", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
                     text: q,
+                    source: "stt",
                     session_id: currentSessionId,
-                    request_id: (crypto.randomUUID
-                        ? crypto.randomUUID()
-                        : String(Date.now()) + Math.random())
+                    request_id: (crypto.randomUUID?.() || String(Date.now()) + Math.random())
                 })
             });
-
-            if (!r.ok || !r.body) {
-                throw new Error(`Answer request failed: HTTP ${r.status}`);
-            }
-
             const reader = r.body.getReader();
             const decoder = new TextDecoder();
             let buf = "", acc = "";
             let firstTokenLogged = false;
+            let gotAnyToken = false;
             const t0 = performance.now();
-
-            const handleLine = (line) => {
-                if (!line.startsWith('data: ')) return;
-                try {
-                    const d = JSON.parse(line.slice(6));
-                    if (d.type === 'ai_stream') {
-                        if (!firstTokenLogged) {
-                            console.log(`⚡ First token in ${(performance.now()-t0).toFixed(0)}ms`);
-                            firstTokenLogged = true;
-                        }
-                        acc += d.content || "";
-                        if (acc.length > 0 && !qaAnswer.querySelector('.paragraph, .bullet-item, .chatgpt-code-block')) {
-                            qaAnswer.innerHTML = '';
-                        }
-                        renderStreamingAnswer(qaAnswer, acc);
-                    } else if (d.type === 'ai_complete') {
-                        renderAnswer(qaAnswer, acc, { bulletMode: currentBulletMode });
-                        console.log(`✅ Complete in ${(performance.now()-t0).toFixed(0)}ms`);
-                        pushToQaHistory(q, acc, currentBulletMode);
-                        setTimeout(() => {
-                            qaQuestion.textContent = "Listening for next question...";
-                        }, 500);
-                    } else if (d.type === 'ai_error') {
-                        qaAnswer.innerHTML = `<div class="error">Error: ${escapeHtml(d.error || 'unknown')}</div>`;
-                    }
-                } catch (_) {}
-            };
 
             while (true) {
                 const { value, done } = await reader.read();
                 if (done) break;
                 buf += decoder.decode(value, { stream: true });
-                const events = buf.split('\n\n');
-                buf = events.pop() || "";
-                for (const ev of events) handleLine(ev.trim());
+                const lines = buf.split('\n\n');
+                buf = lines.pop() || "";
+                for (const line of lines) {
+                    if (!line.startsWith('data: ')) continue;
+                    try {
+                        const d = JSON.parse(line.slice(6));
+                        if (d.type === 'ai_stream') {
+                            if (!firstTokenLogged) {
+                                console.log(`⚡ First token in ${(performance.now()-t0).toFixed(0)}ms`);
+                                firstTokenLogged = true;
+                            }
+                            gotAnyToken = true;
+                            acc += d.content || "";
+                            if (acc.length > 0 && !qaAnswer.querySelector('.paragraph, .bullet-item, .chatgpt-code-block')) {
+                                qaAnswer.innerHTML = '';
+                            }
+                            renderStreamingAnswer(qaAnswer, acc);
+                        } else if (d.type === 'ai_complete') {
+                            renderAnswer(qaAnswer, acc, { bulletMode: currentBulletMode });
+                            console.log(`✅ Complete in ${(performance.now()-t0).toFixed(0)}ms`);
+                            pushToQaHistory(q, acc, currentBulletMode);
+
+                            currentTranscript = "";
+                            lastPartialText = "";
+                            lastProcessedText = "";
+                            lastProcessedTime = 0;
+                            lastFinalText = "";
+                            if (qaQuestion) {
+                                qaQuestion.textContent = "";
+                                qaQuestion.classList.remove("partial-text");
+                            }
+                        } else if (d.type === 'ai_error') {
+                            qaAnswer.innerHTML = `<div class="error">Error: ${escapeHtml(d.error || 'unknown')}</div>`;
+                        }
+                    } catch (_) {}
+                }
             }
 
-            // Flush any trailing event left in buf when the stream ends.
-            buf += decoder.decode();
-            const tail = buf.trim();
-            if (tail.startsWith('data: ')) handleLine(tail);
-
+            // ✅ FIX: watchdog
+            if (!gotAnyToken) {
+                console.error('⚠️ Answer stream finished with no tokens');
+                qaAnswer.innerHTML = `<div class="error">No response from model — try again.</div>`;
+            }
         } catch (e) {
-            qaAnswer.innerHTML = `<div class="error">Error: ${escapeHtml(e.message)}</div>`;
+            qaAnswer.innerHTML = `<div class="error">Error: ${e.message}</div>`;
         } finally {
             isAiResponding = false;
             if (btnAnswer) btnAnswer.disabled = false;
@@ -862,8 +938,13 @@ document.addEventListener("DOMContentLoaded", function () {
 
     /* ============ CLEAR ============ */
     async function handleClearButton() {
+        justCleared = true;
+        if (justClearedTimer) clearTimeout(justClearedTimer);
+        justClearedTimer = setTimeout(() => { justCleared = false; }, 150);
+
         currentTranscript = "";
         lastProcessedText = "";
+        lastProcessedTime = 0;
         lastPartialText = "";
         lastFinalText = "";
         duplicateBlockList.clear();
@@ -983,9 +1064,11 @@ document.addEventListener("DOMContentLoaded", function () {
                         return;
                     }
                     if (d.type === "transcript") {
+                        // ✅ FIX: never overwrite the question line while AI is responding
                         if (d.ai_responding) {
-                            if (d.text) qaQuestion.textContent = d.text;
-                        } else handleTranscript(d);
+                            return;
+                        }
+                        handleTranscript(d);
                     }
                 } catch (_) {}
             };
@@ -1000,9 +1083,25 @@ document.addEventListener("DOMContentLoaded", function () {
         } catch (_) { setTimeout(connectSSE, 1000); }
     }
 
-       function handleTranscript(data) {
+    function handleTranscript(data) {
         const text = data.text?.trim();
         if (!text) return;
+
+        // ✅ FIX: only drop when AI is actively responding
+        if (justCleared && isAiResponding) {
+            console.log(`🧹 Ignoring post-click STT: ${text.slice(0, 60)}`);
+            return;
+        }
+
+        if (isAiResponding) {
+            if (data.is_partial || data.is_final === false) {
+                lastPartialText = text;
+            } else if (data.is_final) {
+                currentTranscript = text;
+                lastPartialText = "";
+            }
+            return;
+        }
 
         if (data.source === "mic" && micMuted) return;
         if (data.source === "system" && systemMuted) return;
@@ -1014,25 +1113,29 @@ document.addEventListener("DOMContentLoaded", function () {
             liveInterviewerTimestamp = now;
         }
 
-        // Partial speech: preview only — never submit it as the question.
-        if (data.is_partial || data.is_final === false) {
+        if (data.is_final) {
+            if (text === lastProcessedText && (now - lastProcessedTime) < 300) return;
+            lastProcessedText = text;
+            lastProcessedTime = now;
+
+            lastPartialText = "";
+            currentTranscript = text;
+            if (qaQuestion) {
+                qaQuestion.textContent = currentTranscript;
+                qaQuestion.classList.remove("partial-text");
+            }
+        } else if (data.is_partial) {
             lastPartialText = text;
-            qaQuestion.textContent = text;
-            qaQuestion.classList.add("partial-text");
-            return;
+
+            const base = (currentTranscript || "").trim();
+            if (base && !text.toLowerCase().startsWith(base.toLowerCase())) {
+                currentTranscript = "";
+            }
+            if (qaQuestion) {
+                qaQuestion.textContent = text;
+                qaQuestion.classList.add("partial-text");
+            }
         }
-
-        if (!data.is_final) return;
-
-        // Dedup final transcripts within a very short window.
-        if (text === lastProcessedText && (now - lastProcessedTime) < 300) return;
-        lastProcessedText = text;
-        lastProcessedTime = now;
-
-        lastPartialText = "";
-        currentTranscript = text;
-        qaQuestion.textContent = currentTranscript;
-        qaQuestion.classList.remove("partial-text");
     }
 
     /* ============ STEPS / TABS ============ */
@@ -1383,7 +1486,6 @@ document.addEventListener("DOMContentLoaded", function () {
 
     initialize();
 
-    // SSE watchdog
     setInterval(() => {
         if (isSessionActive && (!sseConnection || sseConnection.readyState === EventSource.CLOSED)) {
             connectSSE();
@@ -1398,7 +1500,7 @@ function escapeHtml(text) {
     return d.innerHTML;
 }
 
-/* ============ COPY-TO-CLIPBOARD (bulletproof for Electron) ============ */
+/* ============ COPY-TO-CLIPBOARD ============ */
 async function copyToClipboard(text, buttonEl) {
     if (!text) return false;
     let ok = false;
@@ -1552,7 +1654,7 @@ function showCopyToast(message) {
     showCopyToast._t = setTimeout(() => toast.classList.remove('show'), 1600);
 }
 
-/* ============ IN-PAGE CONFIRM (Electron-safe) ============ */
+/* ============ IN-PAGE CONFIRM ============ */
 function showInPageConfirm(message) {
     return new Promise((resolve) => {
         const overlay = document.createElement('div');

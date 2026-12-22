@@ -524,4 +524,4 @@ app.on('will-quit', () => {
 app.on('before-quit', () => {
     if (pythonServer) pythonServer.kill();
     if (circleWindow) circleWindow.close();
-});
+}); 
